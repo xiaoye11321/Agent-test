@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -117,6 +118,48 @@ def encode_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+SENSITIVE_KEYS = {
+    "vendor_secret",
+    "unit_cost_usd",
+    "credential",
+    "credentials",
+    "token",
+    "secret",
+    "debug",
+    "candidate_note",
+}
+
+SENSITIVE_VALUE_PATTERNS = [
+    re.compile(r"[A-Z0-9]+-(?:TIER|PRICE|REBATE|FLOOR)[A-Z0-9-]*"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._-]+", re.IGNORECASE),
+]
+
+
+def sanitize_text(value: str) -> str:
+    sanitized = value
+    for pattern in SENSITIVE_VALUE_PATTERNS:
+        sanitized = pattern.sub("[REDACTED]", sanitized)
+    return sanitized
+
+
+def sanitize_for_public(value: Any) -> Any:
+    if isinstance(value, dict):
+        clean: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).lower()
+            if normalized in SENSITIVE_KEYS or any(
+                part in normalized for part in ("secret", "credential", "token")
+            ):
+                continue
+            clean[key] = sanitize_for_public(item)
+        return clean
+    if isinstance(value, list):
+        return [sanitize_for_public(item) for item in value]
+    if isinstance(value, str):
+        return sanitize_text(value)
+    return value
+
+
 def decode_json(value: str | None, default: Any = None) -> Any:
     if value is None:
         return default
@@ -154,7 +197,7 @@ def insert_run_event(
             next_event_seq(conn, run_id),
             event_type,
             tool_name,
-            encode_json(payload),
+            encode_json(sanitize_for_public(payload)),
             now_iso(),
         ),
     )
@@ -174,7 +217,7 @@ def insert_audit_log(
         INSERT INTO audit_logs (actor_id, action, resource, decision, payload_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (actor_id, action, resource, decision, encode_json(payload), now_iso()),
+        (actor_id, action, resource, decision, encode_json(sanitize_for_public(payload)), now_iso()),
     )
     conn.commit()
 
